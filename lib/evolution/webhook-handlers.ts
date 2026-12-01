@@ -17,6 +17,12 @@ import { resolveTemplate } from "@/lib/format/template";
 import { runSalesbotForMessage } from "@/lib/salesbot/engine";
 import { urlPublica } from "@/lib/supabase/endereco";
 import { cartoesParaTexto, lerVcard, previaDoCartao } from "@/lib/format/cartao-contato";
+import {
+  desembrulhar,
+  descreverMensagemEspecial,
+  ehAvisoDeAlbum,
+  idDaMensagemEditada,
+} from "./mensagem-especial";
 import type {
   MessagesUpsertData,
   MessagesUpdateData,
@@ -89,7 +95,7 @@ function sanitizeRawPayload(data: MessagesUpsertData): unknown {
   }
 }
 
-function extractMessageContent(msg: WhatsAppMessageContent | null): {
+function extractMessageContent(embrulhada: WhatsAppMessageContent | null): {
   type: MessageType;
   content: string | null;
   mediaUrl: string | null;
@@ -109,6 +115,7 @@ function extractMessageContent(msg: WhatsAppMessageContent | null): {
     mediaCaption: null as string | null,
     duration: null as number | null,
   };
+  const msg = desembrulhar(embrulhada).mensagem;
   if (!msg) return base;
 
   if (msg.conversation) return { ...base, type: "text", content: msg.conversation };
@@ -165,7 +172,6 @@ function extractMessageContent(msg: WhatsAppMessageContent | null): {
       mediaMimetype: msg.stickerMessage.mimetype ?? null,
     };
   }
-  if (msg.locationMessage) return { ...base, type: "location" };
   if (msg.contactMessage) {
     const cartao = lerVcard(msg.contactMessage.vcard ?? "", msg.contactMessage.displayName);
     return { ...base, type: "contact", content: cartao ? cartoesParaTexto([cartao]) : null };
@@ -178,6 +184,10 @@ function extractMessageContent(msg: WhatsAppMessageContent | null): {
   }
   if (msg.reactionMessage)
     return { ...base, type: "reaction", content: msg.reactionMessage.text };
+
+  // Localização, edição, pedido do catálogo, resposta de botão... (ver o módulo)
+  const especial = descreverMensagemEspecial(msg);
+  if (especial) return { ...base, type: especial.type, content: especial.content };
 
   return base;
 }
@@ -493,7 +503,9 @@ async function persistIncomingMedia(
   instanceId: string,
   evolutionMessageId: string,
   type: string,
-  mimetypeHint: string | null
+  mimetypeHint: string | null,
+  // Mensagem já aberta, para os envoltórios que a Evolution não abre sozinha.
+  mensagemAberta?: unknown
 ) {
   try {
     const { evoFor } = await import("@/lib/evolution/instance");
@@ -502,7 +514,7 @@ async function persistIncomingMedia(
     // instante em que o webhook chega — tenta algumas vezes com intervalo curto.
     let media: { base64: string; mimetype: string } | null = null;
     for (let attempt = 0; attempt < 6; attempt++) {
-      media = await evolution.getBase64FromMedia(evolutionMessageId);
+      media = await evolution.getBase64FromMedia(evolutionMessageId, false, mensagemAberta);
       if (media?.base64) break;
       await new Promise((r) => setTimeout(r, 2000));
     }
@@ -539,10 +551,14 @@ async function persistIncomingMedia(
 export async function handleMessagesUpsert(instanceName: string, data: MessagesUpsertData) {
   const instanceId = await getOrCreateInstance(instanceName);
 
+  // Em conversa com mensagens temporárias (e em outros envoltórios) a mensagem
+  // de verdade -- inclusive edição e exclusão -- vem dentro de `.message`.
+  const { mensagem, evolutionAbreSozinha } = desembrulhar(data.message);
+
   // Edições e exclusões (revoke) do WhatsApp chegam como `protocolMessage` no
   // fluxo de mensagens — não são mensagens reais. Tratamos e saímos cedo.
   const proto = (
-    data.message as unknown as {
+    mensagem as unknown as {
       protocolMessage?: {
         key?: { id?: string };
         type?: string | number;
@@ -574,6 +590,9 @@ export async function handleMessagesUpsert(instanceName: string, data: MessagesU
     return;
   }
 
+  // As fotos do álbum chegam uma a uma logo depois; o aviso em si é vazio.
+  if (ehAvisoDeAlbum(mensagem)) return;
+
   // O `pushName` e o nome de quem ENVIOU. Na mensagem que a loja manda, isso e
   // o nome do perfil da propria loja -- e era gravado como se fosse o nome do
   // cliente. Era por isso que apareciam conversas chamadas "Vivence Home
@@ -595,7 +614,7 @@ export async function handleMessagesUpsert(instanceName: string, data: MessagesU
     extractAdReferral(data)
   );
 
-  const extracted = extractMessageContent(data.message);
+  const extracted = extractMessageContent(mensagem);
   const timestamp = new Date(data.messageTimestamp * 1000).toISOString();
   const supabase = createServiceClient();
 
@@ -604,7 +623,9 @@ export async function handleMessagesUpsert(instanceName: string, data: MessagesU
   // mostrar o trecho acima do balão -- como no WhatsApp. Sem isso o atendente
   // lê "pode ser esse" sem saber a que se refere.
   let replyToId: string | null = null;
-  const citadaId = extractQuotedId(data);
+  // Edição feita no celular: o aviso aparece citando a mensagem editada.
+  const editadaId = idDaMensagemEditada(mensagem);
+  const citadaId = editadaId ?? extractQuotedId(data);
   if (citadaId) {
     const { data: citada } = await supabase
       .from("messages")
@@ -644,6 +665,14 @@ export async function handleMessagesUpsert(instanceName: string, data: MessagesU
     throw new Error(msgErr.message);
   }
 
+  if (editadaId) {
+    await supabase
+      .from("messages")
+      .update({ edited_at: new Date().toISOString() })
+      .eq("instance_id", instanceId)
+      .eq("evolution_message_id", editadaId);
+  }
+
   // Mídia recebida (não from_me): baixa da Evolution e salva no Storage
   // (a URL .enc do WhatsApp não é acessível). Best-effort.
   // Persiste mídia de mensagens recebidas E enviadas (do celular ou do CRM):
@@ -656,7 +685,10 @@ export async function handleMessagesUpsert(instanceName: string, data: MessagesU
     // baixa mídias grandes — o after() mantém a função viva até concluir.
     const mediaId = data.key.id;
     const mediaMime = extracted.mediaMimetype;
-    after(() => persistIncomingMedia(instanceId, mediaId, extracted.type, mediaMime));
+    const mensagemAberta = evolutionAbreSozinha ? undefined : { key: data.key, message: mensagem };
+    after(() =>
+      persistIncomingMedia(instanceId, mediaId, extracted.type, mediaMime, mensagemAberta)
+    );
   }
 
   // Atualiza preview + unread_count na conversa

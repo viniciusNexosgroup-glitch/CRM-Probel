@@ -239,7 +239,10 @@ function makeEvolution(instanceOverride?: string) {
    */
   async getBase64FromMedia(
     messageId: string,
-    convertToMp4 = false
+    convertToMp4 = false,
+    // `{ key, message }` já aberto. Sem ele, a Evolution busca a mensagem pelo
+    // id e só abre alguns envoltórios -- a foto de um álbum vinha sem arquivo.
+    mensagemAberta?: unknown
   ): Promise<{ base64: string; mimetype: string } | null> {
     const instanceName = resolveInstance();
     try {
@@ -247,7 +250,10 @@ function makeEvolution(instanceOverride?: string) {
         `/chat/getBase64FromMediaMessage/${instanceName}`,
         {
           method: "POST",
-          body: JSON.stringify({ message: { key: { id: messageId } }, convertToMp4 }),
+          body: JSON.stringify({
+            message: mensagemAberta ?? { key: { id: messageId } },
+            convertToMp4,
+          }),
         }
       );
       const base64 = res.base64 ?? res.media;

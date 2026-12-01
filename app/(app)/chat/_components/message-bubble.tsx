@@ -225,6 +225,8 @@ function previewOf(msg: MessageRow): string {
       return msg.media_filename ?? "📄 Documento";
     case "sticker":
       return "🏷️ Figurinha";
+    case "location":
+      return "📍 Localização";
     default:
       return "Mensagem";
   }
@@ -246,7 +248,9 @@ export function MessageBubble({
   onDelete?: (msg: MessageRow) => void;
 }) {
   const fromMe = msg.from_me;
-  const isMedia = msg.message_type !== "text" && msg.message_type !== "reaction";
+  // Localização e tipo não reconhecido são texto (link do mapa, aviso). Antes
+  // caíam no "Documento" que não abria, e parecia mensagem que não chegou.
+  const isMedia = !["text", "reaction", "location", "unknown"].includes(msg.message_type);
   // Editar: só texto próprio não-apagado. Apagar: qualquer msg própria não-apagada.
   const canEdit = fromMe && !msg.is_deleted && msg.message_type === "text" && !!onEdit;
   const canDelete = fromMe && !msg.is_deleted && !!onDelete;
@@ -337,7 +341,13 @@ export function MessageBubble({
             {msg.content ? (
               <TextoComLinks texto={msg.content} />
             ) : (
-              <span className="opacity-60">(mensagem sem conteúdo)</span>
+              <span className="opacity-60 italic">
+                {msg.message_type === "location"
+                  ? "📍 Localização (abra no celular para ver)"
+                  : msg.message_type === "unknown"
+                    ? "Tipo de mensagem que o CRM ainda não mostra. Veja no celular."
+                    : "(mensagem sem conteúdo)"}
+              </span>
             )}
           </p>
         )}
